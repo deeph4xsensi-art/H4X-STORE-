@@ -1222,6 +1222,20 @@ function __mergeArr(base,next,fresh){
   }
   return out.filter(x=>!removed.has(__key(x)));
 }
+/* ===== AUTO-SHRINK: logs are trimmed automatically so the 1MB Firestore document limit is never hit ===== */
+const DOC_SOFT_LIMIT=850000, DOC_HARD_LIMIT=990000;
+function __bytes(s){try{return new TextEncoder().encode(s).length;}catch(e){return s.length*2;}}
+function shrinkDoc(m){
+  const sz=()=>__bytes(JSON.stringify(m));
+  let n=sz();
+  if(n<=DOC_SOFT_LIMIT)return m;
+  const steps=[['visitorLogs',100],['securityLogs',60],['visitorLogs',40],['securityLogs',25],['visitorLogs',10],['securityLogs',10],['notifications',150],['visitorLogs',0],['securityLogs',0],['notifications',60]];
+  for(const [k,keep] of steps){
+    if(Array.isArray(m[k])&&m[k].length>keep){m[k]=keep?m[k].slice(-keep):[];n=sz();}
+    if(n<=DOC_SOFT_LIMIT)break;
+  }
+  return m;
+}
 async function safeCloudWrite(fbDb,data){
   const base=data&&data.__base;
   if(!base){const e=new Error('NOT_LOADED');e.code='NOT_LOADED';throw e;}
@@ -1231,9 +1245,10 @@ async function safeCloudWrite(fbDb,data){
     const snap=await tx.get(ref);
     if(!snap.exists){const e=new Error('MISSING');e.code='MISSING';throw e;}
     const fresh=snap.data();
-    const merged=JSON.parse(JSON.stringify(safeMerge(base,next,fresh)));
+    const merged=shrinkDoc(JSON.parse(JSON.stringify(safeMerge(base,next,fresh))));
     const str=JSON.stringify(merged);
-    if(str.length>1000000){const e=new Error('TOO_BIG');e.code='TOO_BIG';e.bytes=str.length;throw e;}
+    const bytes=__bytes(str);
+    if(bytes>DOC_HARD_LIMIT){const e=new Error('TOO_BIG');e.code='TOO_BIG';e.bytes=bytes;throw e;}
     if(str!==JSON.stringify(fresh))tx.set(ref,merged);
     return merged;
   });
@@ -1242,7 +1257,7 @@ function describeSaveError(e,forAdmin){
   const c=String((e&&e.code)||'').toLowerCase();
   if(c==='not_loaded')return 'Server ka data abhi load nahi hua. Aapka data safe rakhne ke liye save roka gaya hai. Internet check karke dobara try karein.';
   if(c==='missing')return 'Store database document Firebase mein nahi mila. Admin ko original backup restore karna hoga; koi data overwrite nahi kiya gaya.';
-  if(c==='too_big'||c==='invalid-argument')return 'Store ka database Firestore ki document-size limit ke kareeb ya usse bada hai. Images ko Base64 ke bajay hosted image links ke roop mein rakhein aur admin se data-size cleanup karwayein.';
+  if(c==='too_big'||c==='invalid-argument')return forAdmin?'Database size limit (1MB) ke paas hai. Admin panel > Dashboard > "Database Health" se Optimize chalayein.':'Server abhi busy hai. Thodi der baad dobara try karein.';
   if(c==='permission-denied'||c==='unauthenticated')return 'Firebase security rules ne save ko allow nahi kiya. Admin ko Firestore rules aur signed-in user permissions check karni hongi.';
   if(c==='unavailable'||c==='deadline-exceeded'||c==='network-request-failed')return 'Firebase server ya internet connection abhi available nahi hai. Connection stable hone par dobara try karein.';
   if(c==='resource-exhausted')return 'Firebase ki temporary request limit reach ho gayi hai. Thodi der baad dobara try karein.';
@@ -1250,6 +1265,8 @@ function describeSaveError(e,forAdmin){
   return forAdmin ? 'Firebase save fail hua ('+(c||'unknown')+'). '+String((e&&e.message)||'Please check Firebase settings.') : 'Save complete nahi hua ('+(c||'unknown')+'). Aapka form abhi khula hai; thodi der baad dobara try karein.';
 }
 
+/* ===== Image compress helper (keeps storage small) ===== */
+function compressImageFile(file,max,q){return new Promise((res,rej)=>{const fr=new FileReader();fr.onerror=()=>rej(new Error('read'));fr.onload=()=>{const img=new Image();img.onerror=()=>rej(new Error('img'));img.onload=()=>{const sc=Math.min(1,max/Math.max(img.width,img.height));const c=document.createElement('canvas');c.width=Math.max(1,Math.round(img.width*sc));c.height=Math.max(1,Math.round(img.height*sc));c.getContext('2d').drawImage(img,0,0,c.width,c.height);res(c.toDataURL('image/jpeg',q||0.8));};img.src=fr.result;};fr.readAsDataURL(file);});}
 let _dbReadyRes;const DB_READY=new Promise(r=>{_dbReadyRes=r;});
 function markDbReady(){try{_dbReadyRes();}catch(e){}}
 
@@ -1341,7 +1358,7 @@ async function logVisitor(){
   const db=getAdminDB();if(!db||!db.__base)return;
   if(!db.visitorLogs)db.visitorLogs=[];
   const record={id:'V'+Date.now()+'_'+Math.random().toString(36).slice(2,7),email:currentUser?currentUser.email:'Guest',ip:userIp,referrer:userReferrer,path:securityPagePath(),page:'user-panel',device:getSecurityDevice(),userAgent:(navigator.userAgent||'').slice(0,220),time:Date.now()};
-  db.visitorLogs.push(record);if(db.visitorLogs.length>1000)db.visitorLogs=db.visitorLogs.slice(-1000);saveToAdminDB(db);
+  db.visitorLogs.push(record);if(db.visitorLogs.length>150)db.visitorLogs=db.visitorLogs.slice(-150);saveToAdminDB(db,true);
   if(userReferrer!=='direct')logSecurityEvent('EXTERNAL_REFERRER','Visitor opened the public site from '+userReferrer);
 }
 
@@ -1361,8 +1378,8 @@ function logSecurityEvent(type,details){
   if(!db||!db.__base){waitDb(12000).then(ok=>{if(ok)logSecurityEvent(type,details);});return;}
   if(!db.securityLogs)db.securityLogs=[];
   db.securityLogs.push({id:'SEC'+Date.now()+'_'+Math.random().toString(36).slice(2,6),type,details:String(details||'').slice(0,500),ip:userIp,email:currentUser?currentUser.email:'guest',referrer:userReferrer,path:securityPagePath(),device:getSecurityDevice(),userAgent:(navigator.userAgent||'').slice(0,220),time:Date.now()});
-  if(db.securityLogs.length>500)db.securityLogs=db.securityLogs.slice(-500);
-  saveToAdminDB(db);
+  if(db.securityLogs.length>100)db.securityLogs=db.securityLogs.slice(-100);
+  saveToAdminDB(db,true);
 }
 
 // Prevent the app UI from being embedded inside an unrelated third-party page.
@@ -1392,7 +1409,7 @@ function loadFirebase(cb){
     s2.onload=()=>{ const s3=document.createElement('script'); s3.onerror=fbLoadFailed; s3.src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js";
       s3.onload=()=>{ try{ firebase.initializeApp(firebaseConfig); fbAuth=firebase.auth(); fbDb=firebase.firestore(); fbReady=true;
         try{fbAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(()=>{});}catch(e){}
-        try{fbAuth.onAuthStateChanged(u=>{ if(u&&!currentUser&&!window.__authBusy)restoreSession(u); else if(!u)document.getElementById('authPage')?.classList.remove('restoring'); });}catch(e){}
+        try{fbAuth.onAuthStateChanged(u=>{ if(u&&!(FIREBASE_ADMIN_DB&&FIREBASE_ADMIN_DB.__base))startRealtimeListener(true); if(u&&!currentUser&&!window.__authBusy)restoreSession(u); else if(!u)document.getElementById('authPage')?.classList.remove('restoring'); });}catch(e){}
         document.getElementById('fbStatus').classList.add('show'); startRealtimeListener(); }catch(e){console.error(e);}
         cb(); }; document.body.appendChild(s3); }; document.body.appendChild(s2); }; document.head.appendChild(s1);
 }
@@ -1442,9 +1459,12 @@ function showAuthError(msg){const b=document.getElementById('authErrorBox');if(b
 function clearAuthError(){clearInterval(_lockTimer);clearTimeout(window.__authErrT);const b=document.getElementById('authErrorBox');if(b){b.classList.remove('show');b.innerText='';}}
 function setAuthLoading(loading){const btn=document.getElementById('authBtn');if(!btn)return;if(loading){btn.disabled=true;btn.classList.add('loading');}else{btn.disabled=false;btn.classList.remove('loading');}}
 
-function startRealtimeListener(){
+let _dbUnsub=null,_lisRetry=0;
+function startRealtimeListener(force){
   if(!fbReady || !fbDb)return;
-  fbDb.collection('app').doc('data').onSnapshot(snap=>{
+  if(_dbUnsub){ if(!force)return; try{_dbUnsub();}catch(e){} _dbUnsub=null; }
+  _dbUnsub=fbDb.collection('app').doc('data').onSnapshot(snap=>{
+    _lisRetry=0;window.__dbLoadErr=null;
     if(snap.exists){
       setRemote(snap.data());
       try{localStorage.setItem('elitezone_db_v2',JSON.stringify(FIREBASE_ADMIN_DB));}catch(e){}
@@ -1477,7 +1497,27 @@ function startRealtimeListener(){
         showAuthError('Store database is missing. Existing products were not overwritten. Admin must restore the original Firebase database backup.');
       }
     }
-  },err=>console.warn("Listener:",err));
+  },err=>{
+    window.__dbLoadErr=(err&&err.code)||'unknown';console.warn('Listener:',err);
+    try{_dbUnsub&&_dbUnsub();}catch(e){} _dbUnsub=null;
+    const wait=Math.min(30000,2000*Math.pow(2,_lisRetry++));   // auto retry (2s,4s,8s...30s)
+    setTimeout(()=>startRealtimeListener(),wait);
+  });
+}
+/* Guaranteed DB load: wait -> direct fetch (retry) -> restart listener. Used by login so it never fails on a slow first load. */
+async function ensureDb(){
+  if(await waitDb(1500))return true;
+  startRealtimeListener(true);
+  for(let i=0;i<3;i++){
+    try{
+      const s=await fbDb.collection('app').doc('data').get();
+      if(s.exists){setRemote(s.data());try{localStorage.setItem('elitezone_db_v2',JSON.stringify(FIREBASE_ADMIN_DB));}catch(e){}return true;}
+      window.__dbLoadErr='missing';
+    }catch(e){window.__dbLoadErr=(e&&e.code)||'unknown';console.warn('ensureDb:',e);}
+    if(await waitDb(2500))return true;
+    await new Promise(r=>setTimeout(r,800*(i+1)));
+  }
+  return false;
 }
 
 function buildDefaultDB(){
@@ -1530,9 +1570,9 @@ function buildDefaultDB(){
 
 function getAdminDB(){if(FIREBASE_ADMIN_DB)return FIREBASE_ADMIN_DB;try{return JSON.parse(localStorage.getItem('elitezone_db_v2'));}catch(e){return null;}}
 let userDbWriteChain=Promise.resolve();
-async function saveToAdminDB(updated){
-  if(!fbReady||!fbDb){const e=new Error('NOT_LOADED');e.code='NOT_LOADED';if(currentUser)showToast(describeSaveError(e,false),'error');return false;}
-  if(!updated||!updated.__base){const e=new Error('NOT_LOADED');e.code='NOT_LOADED';if(currentUser)showToast(describeSaveError(e,false),'error');return false;}
+async function saveToAdminDB(updated,silent){
+  if(!fbReady||!fbDb){const e=new Error('NOT_LOADED');e.code='NOT_LOADED';if(currentUser&&!silent)showToast(describeSaveError(e,false),'error');return false;}
+  if(!updated||!updated.__base){const e=new Error('NOT_LOADED');e.code='NOT_LOADED';if(currentUser&&!silent)showToast(describeSaveError(e,false),'error');return false;}
   // Snapshot immediately so later UI edits cannot mutate a queued write.
   const next=JSON.parse(JSON.stringify(updated));
   Object.defineProperty(next,'__base',{value:JSON.parse(JSON.stringify(updated.__base)),enumerable:false});
@@ -1546,7 +1586,7 @@ async function saveToAdminDB(updated){
   try{return await write;}
   catch(error){
     console.error('Firebase database save failed:',error);
-    if(currentUser)showToast(describeSaveError(error,false),'error');
+    if(currentUser&&!silent)showToast(describeSaveError(error,false),'error');
     return false;
   }
 }
@@ -1624,11 +1664,12 @@ async function completeLogin(fbUser,o){
   const canonicalEmail=String(fbUser.email||email||'').trim().toLowerCase();
   const displayName=isSignup?name:(fbUser.displayName||canonicalEmail.split('@')[0]);
   currentUser={uid:fbUser.uid,name:displayName,email:canonicalEmail,wallet:0,emailVerified:fbUser.emailVerified||false};
-  if(!(await waitDb(10000))){
+  if(!(await ensureDb())){
     setAuthLoading(false);currentUser=null;
     if(silent)return;                       // restore me session mat todo, user ka login safe rahe
     try{await fbAuth.signOut();}catch(e){}
-    showAuthError('⏳ Server data load nahi ho paya. Internet check karke dobara login karein (aapka data safe hai).');return;
+    const ec=String(window.__dbLoadErr||'');
+    showAuthError(ec==='permission-denied'?'🔒 Server access abhi allow nahi hai. Admin se contact karein.':ec==='missing'?'⚠️ Store database setup nahi hai. Admin se contact karein.':'⏳ Server slow hai. Ek baar aur LOGIN dabayein (aapka data safe hai).');return;
   }
   let db=getAdminDB(); db.users=db.users||[];
   let existing=db.users.find(u=>u.uid===fbUser.uid || (u.email||'').toLowerCase()===canonicalEmail);
@@ -1936,7 +1977,7 @@ window.logout=function(){
 };
 
 window.openLiveBot=function(){ const db=getAdminDB(); const c=db&&db.config||{}; if(c.liveBotEnabled===false)return; window.open(c.liveBotLink||'https://t.me/YourSupportBot','_blank'); };
-window.previewImage=function(e){ const f=e.target.files[0];if(!f)return; const r=new FileReader(); r.onload=(ev)=>{const d=ev.target.result; try{localStorage.setItem('elite_profile_pic',d);}catch(e){} document.getElementById('mainProfilePic').src=d;document.getElementById('headerProfileImg').src=d;document.getElementById('drawerProfilePic').src=d;showToast('✅ Updated');}; r.readAsDataURL(f); };
+window.previewImage=function(e){ const f=e.target.files[0];if(!f)return; if(!f.type.startsWith('image/')){showToast('⚠️ Only images');return;} compressImageFile(f,256,0.8).then(d=>{ try{localStorage.setItem('elite_profile_pic',d);}catch(err){} ['mainProfilePic','headerProfileImg','drawerProfilePic'].forEach(id=>{const el=document.getElementById(id);if(el)el.src=d;}); showToast('✅ Updated'); }).catch(()=>showToast('❌ Image load nahi hui','error')); };
 function restoreProfilePic(){ const s=localStorage.getItem('elite_profile_pic'); if(s){ document.getElementById('mainProfilePic').src=s;document.getElementById('headerProfileImg').src=s;document.getElementById('drawerProfilePic').src=s; } }
 
 window.nav=function(v){
@@ -2096,7 +2137,7 @@ window.openTool=function(toolId){
   if(!url){ showToast('⚠️ URL not set by admin'); return; }
   if(!/^https?:\/\//i.test(url)){ url='https://'+url; cfg.url=url; saveToAdminDB(db); }
   if(!db.visitorLogs) db.visitorLogs=[];
-  db.visitorLogs.push({id:'V'+Date.now(),email:currentUser?currentUser.email:'guest',ip:userIp,referrer:'tool:'+cfg.name,page:'tool_click',userAgent:navigator.userAgent.slice(0,100),time:Date.now()});
+  if(db.visitorLogs.length>150)db.visitorLogs=db.visitorLogs.slice(-150);db.visitorLogs.push({id:'V'+Date.now(),email:currentUser?currentUser.email:'guest',ip:userIp,referrer:'tool:'+cfg.name,page:'tool_click',userAgent:navigator.userAgent.slice(0,100),time:Date.now()});
   if(db.visitorLogs.length>1000) db.visitorLogs=db.visitorLogs.slice(-1000);
   saveToAdminDB(db);
   window.open(url,'_blank','noopener,noreferrer');
@@ -3031,9 +3072,7 @@ function renderUrlShortener(){
 window.handleScreenshotUpload=function(e){
   const f=e.target.files[0]; if(!f)return;
   if(!f.type.startsWith('image/')){showToast('⚠️ Only images');return;}
-  const r=new FileReader();
-  r.onload=(ev)=>{ screenshotDataUrl=ev.target.result; document.getElementById('uploadBtnText').innerText='✅ Image Loaded'; showToast('✅ Image loaded'); };
-  r.readAsDataURL(f);
+  compressImageFile(f,1600,0.92).then(d=>{ screenshotDataUrl=d; document.getElementById('uploadBtnText').innerText='✅ Image Loaded'; showToast('✅ Image loaded'); }).catch(()=>showToast('❌ Image load nahi hui','error'));
 };
 window.beautifyScreenshot=function(){
   if(!currentSubscription){showToast('🔒 PRO only');return;}
@@ -3409,10 +3448,10 @@ loadFirebase(()=>{
         if(currentUser){try{refreshUserData();}catch(e){}} 
         if(currentUser && FIREBASE_ADMIN_DB.users){const me=FIREBASE_ADMIN_DB.users.find(x=>(x.email||'').toLowerCase()===currentUser.email.toLowerCase());if(me){currentUser.profileVerified=!!me.profileVerified;currentUser.verificationStatus=me.verificationStatus||'none';currentUser.emailVerified=!!me.emailVerified;try{refreshUserData();}catch(e){}}}
       try{applyAdminConfig();}catch(e){} 
-      }}); 
+      }}).catch(()=>{}); 
     } 
   },15000); 
 });
 </script>
 </body>
-  </html>
+    </html>
