@@ -1239,13 +1239,15 @@ async function safeCloudWrite(fbDb,data){
   });
 }
 function describeSaveError(e,forAdmin){
-  const c=e&&e.code;
-  if(c==='NOT_LOADED')return 'Server ka data abhi load nahi hua — data safe rakhne ke liye save roka gaya. Thodi der baad try karein.';
-  if(!forAdmin)return 'Save nahi ho paya. Thodi der baad dobara try karein.';
-  if(c==='MISSING')return 'Firebase database document missing hai. Pehle backup restore karein; save nahi kiya.';
-  if(c==='TOO_BIG'||c==='invalid-argument')return 'Database 1MB limit cross kar raha hai'+(e.bytes?' ('+Math.round(e.bytes/1024)+' KB)':'')+'. Gallery se base64 screenshots mat daalo, image LINKS use karo ya purana data delete karo.';
-  if(c==='permission-denied')return 'Firestore rules ne write block kiya (permission denied). Rules check karein.';
-  return 'Firebase save fail hua: '+((e&&e.message)||'unknown');
+  const c=String((e&&e.code)||'').toLowerCase();
+  if(c==='not_loaded')return 'Server ka data abhi load nahi hua. Aapka data safe rakhne ke liye save roka gaya hai. Internet check karke dobara try karein.';
+  if(c==='missing')return 'Store database document Firebase mein nahi mila. Admin ko original backup restore karna hoga; koi data overwrite nahi kiya gaya.';
+  if(c==='too_big'||c==='invalid-argument')return 'Store ka database Firestore ki document-size limit ke kareeb ya usse bada hai. Images ko Base64 ke bajay hosted image links ke roop mein rakhein aur admin se data-size cleanup karwayein.';
+  if(c==='permission-denied'||c==='unauthenticated')return 'Firebase security rules ne save ko allow nahi kiya. Admin ko Firestore rules aur signed-in user permissions check karni hongi.';
+  if(c==='unavailable'||c==='deadline-exceeded'||c==='network-request-failed')return 'Firebase server ya internet connection abhi available nahi hai. Connection stable hone par dobara try karein.';
+  if(c==='resource-exhausted')return 'Firebase ki temporary request limit reach ho gayi hai. Thodi der baad dobara try karein.';
+  if(c==='failed-precondition')return 'Firebase database ki required configuration ya permission condition poori nahi hui. Admin ko Firebase setup check karna hoga.';
+  return forAdmin ? 'Firebase save fail hua ('+(c||'unknown')+'). '+String((e&&e.message)||'Please check Firebase settings.') : 'Save complete nahi hua ('+(c||'unknown')+'). Aapka form abhi khula hai; thodi der baad dobara try karein.';
 }
 
 let _dbReadyRes;const DB_READY=new Promise(r=>{_dbReadyRes=r;});
@@ -1527,18 +1529,24 @@ function buildDefaultDB(){
 }
 
 function getAdminDB(){if(FIREBASE_ADMIN_DB)return FIREBASE_ADMIN_DB;try{return JSON.parse(localStorage.getItem('elitezone_db_v2'));}catch(e){return null;}}
+let userDbWriteChain=Promise.resolve();
 async function saveToAdminDB(updated){
-  try{
-    if(!fbReady||!fbDb){const e=new Error('NOT_LOADED');e.code='NOT_LOADED';throw e;}
-    const next=JSON.parse(JSON.stringify(updated));
-    if(updated&&updated.__base)Object.defineProperty(next,'__base',{value:updated.__base,enumerable:false});
-    const merged=await safeCloudWrite(fbDb,next);       // transaction + 3-way merge (never blind overwrite)
+  if(!fbReady||!fbDb){const e=new Error('NOT_LOADED');e.code='NOT_LOADED';if(currentUser)showToast(describeSaveError(e,false),'error');return false;}
+  if(!updated||!updated.__base){const e=new Error('NOT_LOADED');e.code='NOT_LOADED';if(currentUser)showToast(describeSaveError(e,false),'error');return false;}
+  // Snapshot immediately so later UI edits cannot mutate a queued write.
+  const next=JSON.parse(JSON.stringify(updated));
+  Object.defineProperty(next,'__base',{value:JSON.parse(JSON.stringify(updated.__base)),enumerable:false});
+  const write=userDbWriteChain.then(async()=>{
+    const merged=await safeCloudWrite(fbDb,next); // Firestore transaction + three-way merge
     const fresh=setRemote(merged);
-    try{localStorage.setItem('elitezone_db_v2',JSON.stringify(fresh));}catch(e){}
+    try{localStorage.setItem('elitezone_db_v2',JSON.stringify(fresh));}catch(e){console.warn('Local cache update failed:',e);}
     return true;
-  }catch(error){
+  });
+  userDbWriteChain=write.catch(error=>{console.error('Firebase database save failed:',error);});
+  try{return await write;}
+  catch(error){
     console.error('Firebase database save failed:',error);
-    if(currentUser&&!(error&&error.code==='NOT_LOADED')){try{showToast(describeSaveError(error,false),'error');}catch(e){}}
+    if(currentUser)showToast(describeSaveError(error,false),'error');
     return false;
   }
 }
@@ -1756,26 +1764,46 @@ window.selectStar=function(n){
   document.getElementById('ratingText').innerText=labels[n]||'';
 };
 window.closeRatingModal=function(){ document.getElementById('ratingModal').classList.remove('open'); };
-window.submitRating=function(){
+window.submitRating=async function(){
+  if(window.__ratingSubmitting)return;
   if(!currentUser){showToast('Login first','error');return;}
   if(selectedStar<1){showToast('⚠️ Select stars first','error');return;}
-  const text=document.getElementById('ratingReview').value.trim();
-  const db=getAdminDB();
-  if(!db.reviews) db.reviews=[];
-  const ratingCfg=db.premium&&db.premium.rating||{enabled:true,multiple:false};
-  if(!ratingCfg.multiple){
-    const existing=db.reviews.find(r=>(r.email||'').toLowerCase()===currentUser.email.toLowerCase());
-    if(existing){showToast('⚠️ Already rated!','error');return;}
+  const currentDB=getAdminDB();
+  if(!currentDB||!currentDB.__base){showToast('Store data abhi load ho raha hai. Thodi der baad rating submit karein.','error');return;}
+  const ratingCfg=currentDB.premium&&currentDB.premium.rating||{enabled:true,multiple:false};
+  if(!ratingCfg.enabled){showToast('Rating abhi admin ne disable kiya hai.','error');return;}
+  const email=(currentUser.email||'').toLowerCase();
+  if(!ratingCfg.multiple&&(currentDB.reviews||[]).some(r=>(r.email||'').toLowerCase()===email)){
+    showToast('⚠️ Aap pehle hi rating de chuke hain.','error');return;
   }
-  db.reviews.push({id:'R'+Date.now(),email:currentUser.email,userName:currentUser.name,stars:selectedStar,text:text,ip:userIp,referrer:userReferrer,userAgent:navigator.userAgent.slice(0,100),isNew:true,time:Date.now()});
-  saveToAdminDB(db);
-  closeRatingModal();
-  selectedStar=0;
-  document.querySelectorAll('.rating-star').forEach(s=>s.classList.remove('selected'));
-  document.getElementById('ratingReview').value='';
-  document.getElementById('ratingText').innerText='';
-  showToast('⭐ Thanks for rating!');
-  renderPublicReviews();
+  const submitBtn=document.querySelector('#ratingModal button[onclick="submitRating()"]');
+  const oldBtnText=submitBtn?submitBtn.innerHTML:'';
+  window.__ratingSubmitting=true;
+  if(submitBtn){submitBtn.disabled=true;submitBtn.innerHTML='<i class="fas fa-spinner fa-spin"></i> SAVING...';}
+  try{
+    // Work on a copy. A failed write must not leave a fake review in the live UI.
+    const next=JSON.parse(JSON.stringify(currentDB));
+    Object.defineProperty(next,'__base',{value:JSON.parse(JSON.stringify(currentDB.__base)),enumerable:false});
+    next.reviews=Array.isArray(next.reviews)?next.reviews:[];
+    const reviewText=document.getElementById('ratingReview').value.trim().slice(0,300);
+    next.reviews.push({id:'R'+Date.now()+'_'+Math.random().toString(36).slice(2,7),email:currentUser.email,userName:currentUser.name,stars:selectedStar,text:reviewText,ip:userIp,referrer:userReferrer,userAgent:(navigator.userAgent||'').slice(0,100),isNew:true,time:Date.now()});
+    const saved=await saveToAdminDB(next);
+    if(!saved)return; // Keep the form open; user can retry without re-entering it.
+    closeRatingModal();
+    selectedStar=0;
+    document.querySelectorAll('.rating-star').forEach(s=>s.classList.remove('selected'));
+    document.getElementById('ratingReview').value='';
+    document.getElementById('ratingText').innerText='';
+    showToast('⭐ Rating successfully saved!');
+    renderPublicReviews();
+    renderMyRating();
+  }catch(error){
+    console.error('Rating submission failed:',error);
+    showToast(describeSaveError(error,false),'error');
+  }finally{
+    window.__ratingSubmitting=false;
+    if(submitBtn){submitBtn.disabled=false;submitBtn.innerHTML=oldBtnText;}
+  }
 };
 
 function renderPublicReviews(){
@@ -3387,4 +3415,4 @@ loadFirebase(()=>{
 });
 </script>
 </body>
-        </html>
+  </html>
